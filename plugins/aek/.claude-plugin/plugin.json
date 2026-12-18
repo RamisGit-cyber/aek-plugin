@@ -1,0 +1,13 @@
+{
+  "name": "aek",
+  "version": "1.0.0",
+  "displayName": "АЭК — ИИ-помощник команды",
+  "description": "Объясняет по-человечески, делает сам, ставит набор инструментов (документы, дизайн, безопасность) и следит за безопасностью данных компании",
+  "author": {
+    "name": "Рамис Жолдошев"
+  },
+  "homepage": "https://github.com/RamisGit-cyber/aek-plugin",
+  "repository": "https://github.com/RamisGit-cyber/aek-plugin",
+  "license": "MIT",
+  "keywords": ["mentor", "beginners", "russian", "documents", "security"]
+}

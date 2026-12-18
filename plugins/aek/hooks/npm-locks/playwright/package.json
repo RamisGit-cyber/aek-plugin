@@ -1,0 +1,7 @@
+{
+  "name": "aek-playwright-mcp",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Закреплённый Playwright MCP (ставится только по отдельной просьбе)",
+  "dependencies": { "@playwright/mcp": "0.0.86" }
+}
