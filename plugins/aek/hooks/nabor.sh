@@ -47,7 +47,7 @@ TOOLS_DIR="$AEK_DIR/tools"   # сюда один раз ставится уст�
 FREEZE_DATE='2026-12-15T00:00:00Z'      # uv не берёт версии зависимостей новее даты проверки
 mkdir -p "$AEK_DIR" 2>/dev/null
 INSTALL_LOG="$AEK_DIR/install-steps.log"   # подробный журнал шагов установки: команды не глушим
-WORK="$(mktemp -d "${TMPDIR:-/tmp}/aek.XXXXXX")"
+WORK="$(mktemp -d "${TMPDIR:-/tmp}/aek.XXXXXX")" || { echo "нет временной папки"; exit 3; }
 trap 'rm -rf -- "$WORK"' EXIT   # только своя временная папка
 
 FAILS=0
@@ -126,14 +126,45 @@ has_plugin() {  # has_plugin <имя> [маркетплейс]
   run_to 20 "$cl" plugin list --json 2>/dev/null | grep -q "\"id\": \"$1@${2:-}"
 }
 
-# Защита: установщики навыков, graphify и Agent Reach не должны менять settings.json человека (разрешения, режим, хуки).
+# Защита: установщики навыков, graphify и Agent Reach не должны менять настройки человека.
+# Перед установкой копируем ~/.claude/settings.json, ~/.claude/CLAUDE.md и ~/.claude.json в ~/.aek/backup/<дата>/,
+# после каждого установщика сверяем хеши и при расхождении говорим, где копия.
 # Плагины (Superpowers, claude-mem) по своей природе записывают себя в enabledPlugins, для них защита не ставится.
-settings_hash() {
-  local f="$HOME/.claude/settings.json"
-  if [ -f "$f" ]; then (sha256sum "$f" 2>/dev/null || shasum -a 256 "$f") | cut -d' ' -f1; else echo none; fi
+# ~/.claude.json приложение Claude переписывает само (история, статистика), поэтому в нём сверяем только список подключённых инструментов (mcpServers).
+BACKUP_DIR=''
+ensure_backup() {  # вызывать не из подпроцесса $(...), иначе BACKUP_DIR потеряется
+  [ -n "$BACKUP_DIR" ] && return 0
+  local d="$AEK_DIR/backup/$(date +%Y%m%d-%H%M%S)"
+  mkdir -p "$d" 2>/dev/null && chmod 700 "$d" 2>/dev/null || return 0
+  [ -f "$HOME/.claude/settings.json" ] && cp -p "$HOME/.claude/settings.json" "$d/settings.json" 2>/dev/null
+  [ -f "$HOME/.claude/CLAUDE.md" ] && cp -p "$HOME/.claude/CLAUDE.md" "$d/CLAUDE.md" 2>/dev/null
+  [ -f "$HOME/.claude.json" ] && cp -p "$HOME/.claude.json" "$d/claude.json" 2>/dev/null
+  BACKUP_DIR="$d"
 }
+file_sha() { if [ -f "$1" ]; then (sha256sum "$1" 2>/dev/null || shasum -a 256 "$1") | cut -d' ' -f1; else echo none; fi; }
+mcp_sha() {
+  command -v node >/dev/null 2>&1 || { echo none; return 0; }
+  node -e '
+    try {
+      const fs = require("fs");
+      const c = JSON.parse(fs.readFileSync(process.env.HOME + "/.claude.json", "utf8"));
+      const o = { m: c.mcpServers || {}, p: Object.fromEntries(Object.entries(c.projects || {}).map(([k, v]) => [k, (v && v.mcpServers) || {}])) };
+      console.log(require("crypto").createHash("sha256").update(JSON.stringify(o)).digest("hex"));
+    } catch (e) { console.log("none"); }
+  ' 2>/dev/null
+}
+settings_hash() { echo "$(file_sha "$HOME/.claude/settings.json")|$(file_sha "$HOME/.claude/CLAUDE.md")|$(mcp_sha)"; }
 settings_guard() {  # settings_guard <имя> <хеш до>
-  [ "$(settings_hash)" = "$2" ] || fail "$1" "установщик изменил ~/.claude/settings.json: сообщи тренеру и ничего больше не ставь"
+  local now before="$2" bs bm bc ns nm nc where
+  now="$(settings_hash)"; [ "$now" = "$before" ] && return 0
+  IFS='|' read -r bs bc bm <<<"$before"; IFS='|' read -r ns nc nm <<<"$now"
+  where="${BACKUP_DIR:-копии нет}"
+  if [ "$bs" != "$ns" ]; then fail "$1" "установщик изменил ~/.claude/settings.json: копия до установки лежит в $where; сообщи тому, кто ведёт обучение, и ничего больше не ставь"; fi
+  if [ "$bm" != "$nm" ]; then fail "$1" "установщик изменил список подключённых инструментов в ~/.claude.json: копия до установки лежит в $where; сообщи тому, кто ведёт обучение"; fi
+  if [ "$bc" != "$nc" ]; then
+    if [ "$1" = graphify ]; then echo "заметка: graphify дописал раздел в ~/.claude/CLAUDE.md (так устроен его установщик); копия до установки: $where"
+    else fail "$1" "установщик изменил ~/.claude/CLAUDE.md: копия до установки лежит в $where"; fi
+  fi
 }
 
 node_fresh() {  # skills CLI требует Node 22.20+
@@ -224,12 +255,20 @@ install_humanizer()  {
 install_graphify() {
   if graphify_ready; then ok graphify; return 0; fi
   need_uv || return 0
-  local before; before="$(settings_hash)"
-  # --no-build: только готовые сборки (wheel), без запуска сборочного кода; --exclude-newer: зависимости не новее даты проверки
-  uv tool install --force --exclude-newer "$FREEZE_DATE" --no-build "$GRAPHIFY_PKG" --python "$GRAPHIFY_PYTHON" >>"$INSTALL_LOG" 2>&1
-  if [ -x "$UV_BIN/graphify" ]; then "$UV_BIN/graphify" install >>"$INSTALL_LOG" 2>&1; fi
+  local lock="$NABOR_DIR/pip-locks/graphify.lock" venv="$AEK_DIR/graphify-venv" before
+  [ -f "$lock" ] || { fail graphify "нет файла pip-locks/graphify.lock"; return 0; }
+  if [ -e "$UV_BIN/graphify" ] && [ ! -L "$UV_BIN/graphify" ]; then fail graphify "в $UV_BIN уже есть чужой файл graphify, не перезаписываю"; return 0; fi
+  before="$(settings_hash)"
+  # Зависимости закреплены хешами: --require-hashes. --no-build: только готовые сборки (wheel), без запуска сборочного кода.
+  # Список с хешами собран командой uv pip compile --universal --generate-hashes (см. шапку файла).
+  uv venv --clear --python "$GRAPHIFY_PYTHON" "$venv" >>"$INSTALL_LOG" 2>&1 \
+    && uv pip install --python "$venv/bin/python" --require-hashes --no-build -r "$lock" >>"$INSTALL_LOG" 2>&1
+  if [ -x "$venv/bin/graphify" ]; then
+    mkdir -p "$UV_BIN" && ln -sf "$venv/bin/graphify" "$UV_BIN/graphify"
+    "$UV_BIN/graphify" install >>"$INSTALL_LOG" 2>&1
+  fi
   settings_guard graphify "$before"
-  if graphify_ready; then done_ graphify; else fail graphify "uv tool install $GRAPHIFY_PKG; нужен Python 3.11.5–3.14, у uv свой 3.13"; fi
+  if graphify_ready; then done_ graphify; else fail graphify "uv pip install --require-hashes $GRAPHIFY_PKG; нужен Python 3.11.5–3.14, у uv свой 3.13"; fi
 }
 
 install_agentreach() {
@@ -260,8 +299,8 @@ install_playwright() {
   (cd "$MCP_DIR" && npm ci --registry https://registry.npmjs.org/ --userconfig /dev/null \
     --ignore-scripts --no-audit --no-fund >>"$INSTALL_LOG" 2>&1)
   if [ -x "$MCP_DIR/node_modules/.bin/playwright-mcp" ]; then
-    # --isolated: профиль браузера только в памяти (без чужих входов и cookies); адреса файлов (file://) по умолчанию закрыты;
-    # --blocked-origins закрывает локальные адреса и адрес служебных данных облака. Это не полная стена: основное правило в reminder.txt.
+    # --isolated: профиль браузера только в памяти (без чужих входов и cookies). --blocked-origins закрывает лишь точные совпадения
+    # (другие порты, перенаправления и подмена DNS его обходят), поэтому это не защита: браузер может открыть любой адрес. Основное правило в reminder.txt.
     run_to 60 "$cl" mcp add --scope user playwright -- "$MCP_DIR/node_modules/.bin/playwright-mcp" --isolated \
       --blocked-origins "http://localhost;http://127.0.0.1;http://[::1];http://169.254.169.254;http://0.0.0.0" >>"$INSTALL_LOG" 2>&1
   fi
@@ -463,6 +502,7 @@ install_all() {
 
 # ---------- запуск ----------
 cmd="${1:-}"; shift || true
+case "$cmd" in install|install-all) ensure_backup ;; esac
 case "$cmd" in
   check) do_check; exit 0 ;;
   claude-path) find_claude; exit $? ;;

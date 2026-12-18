@@ -139,6 +139,14 @@ const readme = readFileSync(join(root, 'README.md'), 'utf8');
 check(/marketplace add RamisGit-cyber\/aek-plugin#v\d+\.\d+\.\d+/.test(readme), 'README: установка должна идти по тегу (#vX.Y.Z)');
 const hook = readFileSync(join(plugin, 'hooks', 'kit-hook.sh'), 'utf8');
 check(/подтверждаю обновление до/.test(hook) && !/plugin marketplace update/.test(hook), 'kit-hook.sh: обновление только по подтверждению и по тегу, без marketplace update');
+check(hook.includes('[0-9a-f]{12}') && hook.includes('${sha:0:12}" != "$short"'), 'kit-hook.sh: подтверждение обновления должно содержать 12 символов коммита и сверяться с тегом');
+check(!/AEK_NOWAIT/.test(hook), 'kit-hook.sh: неиспользуемая AEK_NOWAIT');
+for (const f of ['kit-hook.sh', 'nabor.sh']) {
+  const code = readFileSync(join(plugin, 'hooks', f), 'utf8');
+  for (const m of code.matchAll(/^.*mktemp.*$/gm)) check(/\|\|/.test(m[0]), `${f}: mktemp без проверки: ${m[0].trim().slice(0, 60)}`);
+}
+check(/--require-hashes/.test(nabor) && existsSync(join(plugin, 'hooks', 'pip-locks', 'graphify.lock')), 'nabor.sh: graphify только по списку с хешами');
+check(/ensure_backup/.test(nabor) && /backup/.test(nabor), 'nabor.sh: копии настроек перед установкой');
 
 if (failures.length) {
   console.error(`Провалено проверок: ${failures.length}\n- ${failures.join('\n- ')}`);
